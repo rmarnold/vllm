@@ -451,53 +451,64 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         if _spec_verify_eligible:
             K_PLUS_1 = attn_metadata.max_query_len
             B = N // K_PLUS_1
-            if attn_metadata.query_start_loc.shape[0] == B + 1:
-                from vllm.v1.attention.ops.triton_turboquant_decode import (
-                    triton_turboquant_decode_attention,
-                )
-                # Build synth args mirroring _continuation_prefill's pattern:
-                # synth_seq_lens[req*K1+i] = base_seq_lens[req] - K1 + 1 + i
-                # synth_block_table[req*K1+i] = block_table[req]
-                # All GPU ops — cudagraph-safe.
-                _q_flat = q[:N].view(N, self.num_heads, self.head_size)
-                _offs = torch.arange(
-                    K_PLUS_1, device=q.device,
-                    dtype=attn_metadata.seq_lens.dtype,
-                )
-                _synth_seq_lens = (
-                    attn_metadata.seq_lens[:B, None] - K_PLUS_1 + 1 + _offs[None, :]
-                ).reshape(-1)
-                _synth_block_table = attn_metadata.block_table[:B].repeat_interleave(
-                    K_PLUS_1, dim=0,
-                )
-                # Reuse cached decode buffers from the layer to avoid
-                # per-call torch.empty allocations — these would break
-                # CUDA graph replay (the very thing this PR restores).
-                # Per gemini-code-assist review on this PR.
-                _mid_o_buf = getattr(layer, "_tq_mid_o_buf", None)
-                _output_buf = getattr(layer, "_tq_output_buf", None)
-                _lse_buf = getattr(layer, "_tq_lse_buf", None)
-                attn_out = triton_turboquant_decode_attention(
-                    query=_q_flat,
-                    kv_cache=kv_cache,
-                    block_table=_synth_block_table,
-                    seq_lens=_synth_seq_lens,
-                    Pi=Pi,
-                    centroids=centroids,
-                    scale=self.scale,
-                    mse_bits=self.tq_config.key_mse_bits,
-                    key_packed_size=self.tq_config.key_packed_size,
-                    value_quant_bits=self.tq_config.effective_value_quant_bits,
-                    key_fp8=self.tq_config.key_fp8,
-                    norm_correction=self.tq_config.norm_correction,
-                    PiT=PiT,
-                    mid_o_buf=_mid_o_buf,
-                    output_buf=_output_buf,
-                    lse_buf=_lse_buf,
-                    buf_holder=layer,
-                    max_num_kv_splits=self.max_num_kv_splits,
-                )
-                return attn_out
+            # NOTE: do NOT gate on `query_start_loc.shape[0] == B + 1`. Under FULL
+            # cudagraph capture `query_start_loc` is a persistent buffer padded to the
+            # max batch size, so that check fails on captured steps and the verify batch
+            # silently falls back to the .tolist() per-request prefill path below — the
+            # very path this routing replaces — producing the intermittent corruption
+            # reported on this PR (e.g. "3/5 still corrupt" in the num_decodes==0 batch).
+            # `N == num_actual_tokens` excludes padding and the verify batch is uniform,
+            # so `B = N // K_PLUS_1` is the real request count and `seq_lens[:B]` /
+            # `block_table[:B]` select the real rows even when query_start_loc is padded.
+            from vllm.v1.attention.ops.triton_turboquant_decode import (
+                triton_turboquant_decode_attention,
+            )
+            # Build synth args mirroring _continuation_prefill's pattern:
+            # synth_seq_lens[req*K1+i] = base_seq_lens[req] - K1 + 1 + i
+            # synth_block_table[req*K1+i] = block_table[req]
+            # All GPU ops — cudagraph-safe.
+            _q_flat = q[:N].view(N, self.num_heads, self.head_size)
+            _offs = torch.arange(
+                K_PLUS_1, device=q.device,
+                dtype=attn_metadata.seq_lens.dtype,
+            )
+            # clamp(min=1): cudagraph capture warms with seq_lens=1, so
+            # `seq_lens - K1 + 1 + offs` goes negative and the decode kernel hits an
+            # illegal address mid-capture. No-op for real steps (seq_lens >= prefix+K1).
+            _synth_seq_lens = (
+                attn_metadata.seq_lens[:B, None] - K_PLUS_1 + 1 + _offs[None, :]
+            ).reshape(-1).clamp_(min=1)
+            _synth_block_table = attn_metadata.block_table[:B].repeat_interleave(
+                K_PLUS_1, dim=0,
+            )
+            # Reuse cached decode buffers from the layer to avoid
+            # per-call torch.empty allocations — these would break
+            # CUDA graph replay (the very thing this PR restores).
+            # Per gemini-code-assist review on this PR.
+            _mid_o_buf = getattr(layer, "_tq_mid_o_buf", None)
+            _output_buf = getattr(layer, "_tq_output_buf", None)
+            _lse_buf = getattr(layer, "_tq_lse_buf", None)
+            attn_out = triton_turboquant_decode_attention(
+                query=_q_flat,
+                kv_cache=kv_cache,
+                block_table=_synth_block_table,
+                seq_lens=_synth_seq_lens,
+                Pi=Pi,
+                centroids=centroids,
+                scale=self.scale,
+                mse_bits=self.tq_config.key_mse_bits,
+                key_packed_size=self.tq_config.key_packed_size,
+                value_quant_bits=self.tq_config.effective_value_quant_bits,
+                key_fp8=self.tq_config.key_fp8,
+                norm_correction=self.tq_config.norm_correction,
+                PiT=PiT,
+                mid_o_buf=_mid_o_buf,
+                output_buf=_output_buf,
+                lse_buf=_lse_buf,
+                buf_holder=layer,
+                max_num_kv_splits=self.max_num_kv_splits,
+            )
+            return attn_out
 
         if not attn_metadata.is_prefill:
             # Pure decode batch — fast path
